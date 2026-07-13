@@ -9,7 +9,7 @@ const notificationService = require("../services/notificationService");
 const db                  = require("../config/db");
 const socketMap           = require("./socketMap");
 
-const activeChats = {};
+const activeChats = new Map();
 
 module.exports = (socket, io) => {
   const myId = socket.user.user_id;
@@ -55,28 +55,64 @@ module.exports = (socket, io) => {
         senderId: myId, receiverId, content, type: message_type,
       });
 
-      const isOnline       = socketMap.isOnline(String(receiverId));
-      const senderInChat   = activeChats[myId]         === receiverId;
-      const receiverInChat = activeChats[receiverId]   === myId;
-      const bothInChat     = senderInChat && receiverInChat;
+      const isOnline = socketMap.isOnline(String(receiverId));
+
+const senderInChat =
+  activeChats.get(String(myId)) === String(receiverId);
+
+const receiverInChat =
+  activeChats.get(String(receiverId)) === String(myId);
+
+const bothInChat = senderInChat && receiverInChat;
 
       /* ── REAL-TIME DELIVERY ────────────────────────────────────────── */
-      if (isOnline && bothInChat) {
-        // Both in chat → instant blue double-tick
-        await chatModel.markRead(message.message_id, receiverId);
-        io.to(String(receiverId)).emit("chat_receive", { ...message, is_read: 1, delivered: 1 });
-        io.to(String(myId)).emit("chat_receive",       { ...message, is_read: 1, delivered: 1 });
+    if (isOnline && receiverInChat) {
+  // Receiver is actively viewing this chat
+  await chatModel.markRead(message.message_id, receiverId);
 
-      } else if (isOnline) {
-        // Receiver online but chat not open → gray double-tick
-        io.to(String(receiverId)).emit("chat_receive", { ...message, is_read: 0, delivered: 1 });
-        io.to(String(myId)).emit("chat_receive",       { ...message, is_read: 0, delivered: 1 });
-        io.to(String(myId)).emit("chat_delivered",     { messageId: message.message_id });
+  io.to(String(receiverId)).emit("chat_receive", {
+    ...message,
+    is_read: 1,
+    delivered: 1,
+  });
 
-      } else {
-        // Receiver offline → single tick
-        io.to(String(myId)).emit("chat_receive", { ...message, is_read: 0, delivered: 0 });
-      }
+  io.to(String(myId)).emit("chat_receive", {
+    ...message,
+    is_read: 1,
+    delivered: 1,
+  });
+
+  io.to(String(myId)).emit("chat_read_update", {
+    messageId: message.message_id,
+    readerId: receiverId,
+  });
+
+} else if (isOnline) {
+  // Receiver online but not in chat
+  io.to(String(receiverId)).emit("chat_receive", {
+    ...message,
+    is_read: 0,
+    delivered: 1,
+  });
+
+  io.to(String(myId)).emit("chat_receive", {
+    ...message,
+    is_read: 0,
+    delivered: 1,
+  });
+
+  io.to(String(myId)).emit("chat_delivered", {
+    messageId: message.message_id,
+  });
+
+} else {
+  // Receiver offline
+  io.to(String(myId)).emit("chat_receive", {
+    ...message,
+    is_read: 0,
+    delivered: 0,
+  });
+}
 
       /* ── PUSH NOTIFICATION ─────────────────────────────────────────────
          Send a push when:
@@ -89,8 +125,7 @@ module.exports = (socket, io) => {
 
          Also skip if the receiver has muted this conversation.
       ──────────────────────────────────────────────────────────────────── */
-      if (!bothInChat) {
-        // Check mute — get conversationId from message
+if (!receiverInChat) {        // Check mute — get conversationId from message
         const conversationId = message.conversation_id;
         const receiverMuted  = await chatOptionsModel.isMuted(receiverId, conversationId);
 
@@ -180,10 +215,18 @@ module.exports = (socket, io) => {
   });
 
   /* ── CHAT OPEN ────────────────────────────────────────────────────────── */
-  socket.on("chat_open", async ({ userId, chattingWith }) => {
-    console.log("CHAT OPEN:", userId, "->", chattingWith);
-    activeChats[userId] = chattingWith;
+ socket.on("chat_open", async ({ userId, chattingWith }) => {
+  activeChats.set(
+    String(userId),
+    String(chattingWith)
+  );
 
+  console.log(
+    "CHAT OPEN:",
+    userId,
+    "->",
+    chattingWith
+  );
     // Remove message notifications because the chat is now open
 await notificationService.deleteMessageNotification(
   chattingWith, // sender
@@ -214,6 +257,12 @@ await notificationService.deleteMessageNotification(
   });
 
   /* ── CHAT CLOSE / DISCONNECT ──────────────────────────────────────────── */
-  socket.on("chat_close",  ({ userId }) => { delete activeChats[userId]; });
-  socket.on("disconnect",  ()           => { delete activeChats[myId];   });
+socket.on("chat_close", ({ userId }) => {
+  activeChats.delete(String(userId));
+
+  console.log("CHAT CLOSED:", userId);
+});
+socket.on("disconnect", () => {
+  activeChats.delete(String(myId));
+});
 };
